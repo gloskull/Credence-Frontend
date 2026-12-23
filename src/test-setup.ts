@@ -1,19 +1,42 @@
 import '@testing-library/jest-dom'
-import { afterEach, vi } from 'vitest'
+import { afterEach, beforeEach, vi } from 'vitest'
 import './i18n/config'
-import { resetApiRateLimiter, resetRateLimitNotice } from './api/client' // not re-exported from src/api/index.ts by design — tests reach into ./client directly
+import { resetApiRateLimiter, resetRateLimitNotice, resetIdentityEpoch, resetReplayEntries } from './api/client'
+import { clearApiQueryCache } from './hooks/useApiQuery'
+import { __resetOfflineOutboxForTests } from './lib/offlineOutbox'
+import { resetWalletAdapters } from './lib/wallet/registry'
+import { resetFreighterModuleCache } from './lib/freighterClient'
 
-// Reset the process-wide apiFetch rate limiter between tests so a hot test
-// does not starve subsequent tests of capacity or carry stale bucket state
-// across files. Per-test isolation works because Vitest runs each test file
-// in its own worker (pool: forks) so the singleton scope is per-file only.
-afterEach(() => {
-  resetApiRateLimiter()
-  resetRateLimitNotice()
+beforeEach(() => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL) => {
+      throw new Error(`Unmocked fetch in test: ${String(input)}`)
+    })
+  )
 })
 
-// Guard against Node-environment test files (e.g. useLocalStorage.node.test.ts)
-// that run without a DOM — they use the same global setup file but don't have window.
+afterEach(() => {
+  // Reset module-level state before another test can observe it.
+  clearApiQueryCache()
+  resetIdentityEpoch()
+  resetReplayEntries()
+  __resetOfflineOutboxForTests()
+  resetWalletAdapters()
+  resetFreighterModuleCache()
+  resetApiRateLimiter()
+  resetRateLimitNotice()
+
+  if (typeof window !== 'undefined') {
+    window.localStorage.clear()
+    window.sessionStorage.clear()
+  }
+
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
+
+// Guard against Node-environment test files that share this setup file.
 if (typeof window !== 'undefined') {
   Object.defineProperty(window, 'matchMedia', {
     writable: true,
@@ -72,7 +95,7 @@ if (typeof window !== 'undefined') {
     })
   }
 
-  // Polyfill ResizeObserver for components that use it (e.g. TooltipOnOverflow)
+  // Polyfill ResizeObserver for components that use it (e.g. TooltipOnOverflow).
   if (typeof globalThis.ResizeObserver === 'undefined') {
     globalThis.ResizeObserver = class ResizeObserver {
       private callback: ResizeObserverCallback
@@ -80,7 +103,6 @@ if (typeof window !== 'undefined') {
         this.callback = callback
       }
       observe() {
-        // Fire callback asynchronously so overflow detection runs after render
         Promise.resolve().then(() => {
           this.callback([], this)
         })

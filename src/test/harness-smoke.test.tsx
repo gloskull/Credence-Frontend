@@ -15,4 +15,20 @@ describe('test harness', () => {
 
     expect(screen.getByRole('heading', { name: /credence test harness/i })).toBeInTheDocument()
   })
+
+  it('clears browser storage before the next test', () => {
+    localStorage.setItem('harness-smoke-local', 'must be cleared')
+    sessionStorage.setItem('harness-smoke-session', 'must be cleared')
+  })
+
+  it('starts with empty local and session storage', () => {
+    expect(localStorage.getItem('harness-smoke-local')).toBeNull()
+    expect(sessionStorage.getItem('harness-smoke-session')).toBeNull()
+  })
+
+  it('rejects unmocked fetch calls with the requested URL', async () => {
+    await expect(fetch('/api/harness-smoke')).rejects.toThrow(
+      'Unmocked fetch in test: /api/harness-smoke'
+    )
+  })
 })

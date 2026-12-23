@@ -1,152 +1,228 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { useSearchParams } from 'react-router-dom'
+import AttestationDetailDrawer from '../components/AttestationDetailDrawer'
 import AttestationForm from '../components/AttestationForm'
-import { truncateAddress } from '../lib/stellar'
-import '../components/ActivityTimeline.css'
+import ActivityTimeline from '../components/ActivityTimeline'
+import Button from '../components/Button'
+import Select from '../components/controls/Select'
+import { EmptyState, ErrorState, LoadingSkeleton } from '../components/states'
+import { useToast } from '../components/ToastProvider'
+import type { ActivityItem, AttestationPayload } from '../events'
+import { useDocumentTitle } from '../hooks/useDocumentTitle'
+import {
+  createAttestationIdempotencyKey,
+  useAttestations,
+} from '../hooks/useAttestations'
+import './Attestations.css'
 
-interface AttestationItem {
-  id: string
-  timestamp: string
-  subject: string
-  type: string
-  evidence: string
-  status: string
-  tone: 'success' | 'warning' | 'info'
+export function formatTimestamp(date: Date = new Date()): string {
+  return (
+    date.toLocaleDateString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      timeZone: 'UTC',
+    }) + ' UTC'
+  )
 }
 
-const INITIAL_ATTESTATIONS: AttestationItem[] = [
-  {
-    id: 'att-001',
-    timestamp: 'Jun 22, 14:22 UTC',
-    subject: 'GD6W6SZB2V6J5OQJZP4B3R4O46YIYTRCYN7E7JDF4NLOV33QZJQH2W42',
-    type: 'identity',
-    evidence: 'Keybase identity verification package: Olmid12@keybase',
-    status: 'Verified',
-    tone: 'success',
-  },
-  {
-    id: 'att-002',
-    timestamp: 'Jun 20, 09:48 UTC',
-    subject: 'GBX62XNZ2PAO46YIYTRCYN7E7JDF4NLOV33QZJQH2W42GD6W6SZB2V6J',
-    type: 'peer-vouch',
-    evidence: 'Vouched for node stability and uptime during Q1 2026.',
-    status: 'Pending Review',
-    tone: 'info',
-  },
-]
-
 export default function Attestations() {
-  const [attestations, setAttestations] = useState<AttestationItem[]>(INITIAL_ATTESTATIONS)
+  const { t } = useTranslation()
+  const { addToast } = useToast()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const returnFocusRef = useRef<HTMLElement | null>(null)
+  useDocumentTitle(t('attestations.title', 'Attestations'))
 
-  const handleSubmitSuccess = (payload: { subject: string; type: string; evidence: string }) => {
-    const formatTimestamp = () => {
-      const now = new Date()
-      return now.toLocaleDateString(undefined, {
-        month: 'short',
-        day: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: false,
-      }) + ' UTC'
+  const {
+    items,
+    isLoading,
+    isLoadingMore,
+    hasMore,
+    error,
+    isSubmitting,
+    refetch,
+    loadMore,
+    submitAttestation,
+  } = useAttestations()
+  const [filterTone, setFilterTone] = useState<string>('all')
+
+  const selectedId = searchParams.get('attestation')
+  const selectedItem = selectedId ? (items.find((item) => item.id === selectedId) ?? null) : null
+  const isUnknownId = Boolean(selectedId && !isLoading && !error && !selectedItem)
+
+  const handleSelectItem = (item: ActivityItem) => {
+    returnFocusRef.current = document.getElementById(`trigger-${item.id}`)
+    const next = new URLSearchParams(searchParams)
+    next.set('attestation', item.id)
+    setSearchParams(next)
+  }
+
+  const handleCloseDrawer = () => {
+    const next = new URLSearchParams(searchParams)
+    next.delete('attestation')
+    setSearchParams(next, { replace: true })
+  }
+
+  const handleSubmitSuccess = async (payload: AttestationPayload) => {
+    const idempotencyKey = createAttestationIdempotencyKey()
+    try {
+      await submitAttestation(payload, { idempotencyKey })
+    } catch (err) {
+      addToast(
+        'danger',
+        err instanceof Error && err.message
+          ? err.message
+          : t('attestations.submitError', 'Failed to submit attestation. Please try again.')
+      )
+      throw err
+    }
+  }
+
+  const filteredItems = items.filter((item) => {
+    if (filterTone === 'all') return true
+    return item.tone === filterTone
+  })
+
+  const filterOptions = [
+    { value: 'all', label: t('attestations.filter.all') },
+    { value: 'success', label: t('attestations.filter.success') },
+    { value: 'warning', label: t('attestations.filter.warning') },
+    { value: 'info', label: t('attestations.filter.info') },
+  ]
+
+  const renderTimelineContent = () => {
+    if (isLoading && items.length === 0) {
+      return <LoadingSkeleton variant="dashboard" rows={3} />
     }
 
-    const newItem: AttestationItem = {
-      id: `att-00${attestations.length + 1}`,
-      timestamp: formatTimestamp(),
-      subject: payload.subject,
-      type: payload.type,
-      evidence: payload.evidence,
-      status: 'Submitted',
-      tone: 'success',
+    if (error && items.length === 0) {
+      return (
+        <ErrorState
+          type="backend"
+          message={error.message}
+          action={{
+            label: t('common.retry', 'Try again'),
+            onClick: () => {
+              void refetch()
+            },
+          }}
+        />
+      )
     }
 
-    setAttestations((prev) => [newItem, ...prev])
+    if (items.length === 0) {
+      return (
+        <EmptyState
+          illustration="attestation"
+          title={t('attestations.noData.title', 'No attestations yet')}
+          description={t(
+            'attestations.noData.description',
+            'Submit your first attestation to start building your trust history.'
+          )}
+        />
+      )
+    }
+
+    if (filteredItems.length === 0) {
+      return (
+        <EmptyState
+          illustration="attestation"
+          title={t('attestations.filterEmpty.title', 'No attestations match this status')}
+          description={t(
+            'attestations.filterEmpty.description',
+            'Try viewing all attestations to see recent activity.'
+          )}
+          action={{
+            label: t('attestations.filterEmpty.action', 'View all attestations'),
+            onClick: () => setFilterTone('all'),
+          }}
+        />
+      )
+    }
+
+    return (
+      <>
+        <ActivityTimeline items={filteredItems} onSelect={handleSelectItem} />
+        {hasMore && (
+          <div className="attestationsPage__loadMore">
+            <Button
+              variant="secondary"
+              onClick={() => {
+                void loadMore()
+              }}
+              disabled={isLoadingMore}
+            >
+              {isLoadingMore
+                ? t('attestations.loadingOlder', 'Loading older…')
+                : t('attestations.loadOlder', 'Load older')}
+            </Button>
+          </div>
+        )}
+      </>
+    )
   }
 
   return (
-    <div
-      style={{
-        display: 'grid',
-        gap: 'var(--credence-space-6)',
-        maxWidth: 'var(--credence-container-max)',
-        margin: '0 auto',
-      }}
-    >
+    <div className="attestationsPage">
       <header>
-        <h1 style={{ marginTop: 0, color: 'var(--credence-text-primary)' }}>Attestations</h1>
-        <p style={{ color: 'var(--credence-text-secondary)', margin: 0 }}>
-          Submit cryptographic evidence and vouches to build your economic trust score.
+        <h1>{t('attestations.title')}</h1>
+        <p className="attestationsPage__description">
+          {t('attestations.description')}
         </p>
       </header>
 
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))',
-          gap: 'var(--credence-space-6)',
-          alignItems: 'start',
-        }}
-      >
+      <div className="attestationsPage__columns">
         <section aria-labelledby="form-heading">
           <h2 id="form-heading" className="sr-only">
-            Submit Attestation Form
+            {t('attestations.submitForm')}
           </h2>
-          <AttestationForm onSubmitSuccess={handleSubmitSuccess} />
+          <AttestationForm onSubmitSuccess={handleSubmitSuccess} disabled={isSubmitting} />
         </section>
 
-        <section className="activity-surface" aria-labelledby="timeline-heading">
-          <header className="activity-surface__header">
-            <div>
-              <p className="activity-surface__eyebrow">On-Chain Registry</p>
-              <h2 id="timeline-heading" className="activity-surface__title">
-                Your submitted attestations
-              </h2>
+        <section aria-labelledby="timeline-heading">
+          <div className="attestationsPage__filterRow">
+            <div className="attestationsPage__filterSelect">
+              <Select
+                id="attestation-filter"
+                ariaLabel={t('attestations.filterLabel')}
+                value={filterTone}
+                onChange={setFilterTone}
+                options={filterOptions}
+              />
             </div>
-            <p className="activity-surface__summary">
-              {attestations.length} {attestations.length === 1 ? 'record' : 'records'}
-            </p>
-          </header>
-
-          {attestations.length === 0 ? (
-            <div style={{ textAlign: 'center', padding: 'var(--credence-space-8)' }}>
-              <p style={{ color: 'var(--credence-text-secondary)' }}>No attestations submitted yet.</p>
+          </div>
+          {isUnknownId && (
+            <div className="attestationsPage__notice" role="status">
+              {t('attestations.unknownId', 'Attestation "{{id}}" could not be found.', {
+                id: selectedId,
+              })}
             </div>
-          ) : (
-            <ul className="activity-timeline" aria-label="Recent submitted attestations">
-              {attestations.map((item) => (
-                <li className="activity-row" key={item.id}>
-                  <div className="activity-row__rail" aria-hidden="true">
-                    <span className={`activity-row__node activity-row__node--${item.tone}`} />
-                    <span className="activity-row__line" />
-                  </div>
-
-                  <time className="activity-row__time">{item.timestamp}</time>
-
-                  <div className="activity-row__content">
-                    <div className="activity-row__title-wrap">
-                      <p className="activity-row__title">
-                        {item.type === 'identity'
-                          ? 'Identity Attestation'
-                          : item.type === 'peer-vouch'
-                            ? 'Peer Vouch'
-                            : 'Credential Certification'}
-                      </p>
-                      <span className={`activity-row__status activity-row__status--${item.tone}`}>
-                        {item.status}
-                      </span>
-                    </div>
-                    <p className="activity-row__description">{item.evidence}</p>
-                    <p className="activity-row__actor">
-                      Subject: <code>{truncateAddress(item.subject)}</code>
-                    </p>
-                  </div>
-
-                  <p className="activity-row__meta">ID: {item.id}</p>
-                </li>
-              ))}
-            </ul>
           )}
+          {renderTimelineContent()}
         </section>
       </div>
+
+      <AttestationDetailDrawer
+        open={Boolean(selectedItem)}
+        item={selectedItem}
+        onClose={handleCloseDrawer}
+        returnFocusRef={returnFocusRef}
+        labels={{
+          closeAria: t('attestations.drawer.closeAria', 'Close attestation details'),
+          closeText: t('attestations.drawer.closeText', 'Close'),
+          validator: t('attestations.drawer.validator', 'Validator'),
+          transaction: t('attestations.drawer.transaction', 'Transaction'),
+          rule: t('attestations.drawer.rule', 'Rule'),
+          windowOrNote: t('attestations.drawer.windowOrNote', 'Window / Note'),
+          evidence: t('attestations.drawer.evidence', 'Evidence'),
+          timestamp: t('attestations.drawer.timestamp', 'Timestamp'),
+          viewOnExplorer: t('attestations.drawer.viewOnExplorer', 'View on explorer'),
+          emptyTitle: t('attestations.drawer.emptyTitle', 'No attestation selected'),
+        }}
+      />
     </div>
   )
 }

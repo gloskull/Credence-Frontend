@@ -1,36 +1,81 @@
-import { lazy, Suspense, useCallback, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useMemo, useRef, useState, useId } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { useTranslation } from 'react-i18next'
 import './Bond.css'
 import Banner from '../components/Banner'
+import ConnectGate from '../components/ConnectGate'
 import Disclaimer from '../components/Disclaimer'
 import { useToast } from '../components/ToastProvider'
 import Badge, { type BadgeVariant } from '../components/Badge'
 import ActionCard from '../components/ActionCard'
 import Button from '../components/Button'
-import EmptyState from '../components/states/EmptyState'
-import { useSettings } from '../context/SettingsContext'
+import PageHeader from '../components/PageHeader'
+import { EmptyState, ErrorState, LoadingSkeleton } from '../components/states'
+import AmountInput from '../components/AmountInput'
+import { FormField } from '../components/forms/FormField'
+import ConnectWalletDialog from '../components/ConnectWalletDialog'
+import { useSettingsActions } from '../context/SettingsContext'
 import { useWallet } from '../context/WalletContext'
-import { useDocumentTitle } from '../hooks/useDocumentTitle'
+import { useSeo } from '../hooks/useSeo'
 import { useNetworkMismatch } from '../hooks/useNetworkMismatch'
+import { useBonds } from '../hooks/useBonds'
 import { formatUsdc } from '../lib/format'
-import type { ConfirmDialogPenaltyBreakdown } from '../components/ConfirmDialog'
+import {
+  getPenaltyRate,
+  computeWithdrawBreakdown,
+  type Bond as BondModel,
+} from '../lib/bondPenalty'
+import type { Bond } from '../api/types'
 
 const ConfirmDialog = lazy(() => import('../components/ConfirmDialog'))
 
-const initialBonds: MockBond[] = [
-  { id: 1, amountUsdc: 1000, status: 'locked', durationDays: 30 },
-  { id: 2, amountUsdc: 500, status: 'grace-period', durationDays: 90 },
-  { id: 3, amountUsdc: 750, status: 'active', durationDays: 180 },
-]
+interface BondItem extends BondModel {
+  id: string
+  apiStatus: Bond['status']
+}
+
+function toBondItem(bond: Bond): BondItem {
+  const canBeLocked = bond.status === 'active' || bond.status === 'pending'
+  return {
+    id: bond.id,
+    amountUsdc: Number(bond.amount),
+    status:
+      canBeLocked && bond.maturesAt && Date.parse(bond.maturesAt) > Date.now()
+        ? 'locked'
+        : 'active',
+    apiStatus: bond.status,
+  }
+}
+
+function getBadgeVariant(status: Bond['status']): BadgeVariant {
+  switch (status) {
+    case 'active':
+      return 'active'
+    case 'pending':
+      return 'locked'
+    case 'slashed':
+      return 'slashed'
+    default:
+      return 'unknown'
+  }
+}
+
+function getStatusLabel(status: Bond['status']): string {
+  return status.charAt(0).toUpperCase() + status.slice(1)
+}
+
+/** Minimum USDC required to create a bond. */
+const MIN_BOND_AMOUNT = 10
 
 interface BondRowProps {
-  bond: MockBond
+  bond: BondItem
   isConnected: boolean
-  onWithdraw: (bond: MockBond, event: React.MouseEvent<HTMLButtonElement>) => void
-  onConnect: () => void
+  onWithdraw: (bond: BondItem, event: React.MouseEvent<HTMLButtonElement>) => void
+  onConnect: (event: React.MouseEvent<HTMLButtonElement>) => void
 }
 
 function BondRow({ bond, isConnected, onWithdraw, onConnect }: BondRowProps) {
+  const { t } = useTranslation()
   const [open, setOpen] = useState(false)
   const panelId = `slash-detail-${bond.id}`
   const penaltyRate = getPenaltyRate(bond.status)
@@ -42,7 +87,10 @@ function BondRow({ bond, isConnected, onWithdraw, onConnect }: BondRowProps) {
       <div className="bond__rowHeader">
         <div className="bond__amountColumn">
           <span className="bond__amount">{formatUsdc(bond.amountUsdc)}</span>
-          <Badge variant={bond.status as BadgeVariant} />
+          <Badge
+            variant={getBadgeVariant(bond.apiStatus)}
+            label={getStatusLabel(bond.apiStatus)}
+          />
         </div>
         <div className="bond__actionRow">
           {hasPenalty && (
@@ -53,16 +101,17 @@ function BondRow({ bond, isConnected, onWithdraw, onConnect }: BondRowProps) {
               onClick={() => setOpen((v) => !v)}
               className="bond__penaltyToggle"
             >
-              {open ? 'Hide penalty' : 'Show penalty'}
+              {open ? t('bond.hidePenalty') : t('bond.showPenalty')}
             </button>
           )}
           <Button
             type="button"
             variant={hasPenalty ? 'danger' : 'secondary'}
             onClick={isConnected ? (event) => onWithdraw(bond, event) : onConnect}
-            aria-haspopup={isConnected ? 'dialog' : undefined}
+            aria-haspopup="dialog"
+            aria-describedby={panelId}
           >
-            {isConnected ? 'Withdraw' : 'Connect wallet to withdraw'}
+            {isConnected ? t('bond.withdraw') : t('bond.connectToWithdraw')}
           </Button>
         </div>
       </div>
@@ -77,21 +126,21 @@ function BondRow({ bond, isConnected, onWithdraw, onConnect }: BondRowProps) {
           style={{ display: open ? 'grid' : 'none' }}
         >
           <div className="bond__penaltyRow">
-            <span>Bond amount</span>
+            <span>{t('bond.bondAmount')}</span>
             <span>{breakdown.bondAmount}</span>
           </div>
           <div className="bond__penaltyRow">
-            <span>Penalty ({breakdown.penaltyPercent}%)</span>
-            <span>− {breakdown.penaltyAmount}</span>
+            <span>{t('bond.penalty', { percent: breakdown.penaltyPercent })}</span>
+            <span className="bond__penaltyAmount">−{breakdown.penaltyAmount}</span>
           </div>
           <div className="bond__penaltyRowTotal">
-            <span>You receive</span>
+            <span>{t('bond.youReceive')}</span>
             <span>{breakdown.resultingBalance}</span>
           </div>
         </div>
       ) : (
         <p id={panelId} className="bond__noPenaltyNotice">
-          No early-withdrawal penalty
+          {t('bond.noEarlyWithdrawalPenalty')}
         </p>
       )}
     </li>
@@ -99,26 +148,53 @@ function BondRow({ bond, isConnected, onWithdraw, onConnect }: BondRowProps) {
 }
 
 export default function Bond() {
-  useDocumentTitle('Bond')
+  const { t } = useTranslation()
+  useSeo({
+    title: 'Bond',
+    description:
+      'Lock USDC into the Credence contract to build your on-chain economic reputation. Create bonds, track penalties, and manage withdrawals.',
+  })
 
   const navigate = useNavigate()
   const { addToast } = useToast()
-  const { isConnected, connect, network: walletNetwork } = useWallet()
-  const { setNetwork } = useSettings()
+  const { isConnected, isConnecting, connect, network: walletNetwork } = useWallet()
+  const { setNetwork } = useSettingsActions()
   const networkMismatch = useNetworkMismatch()
-  const [withdrawTarget, setWithdrawTarget] = useState<MockBond | null>(null)
+  const { data: bondData, isLoading: isLoadingBonds, error: bondsError, refetch } = useBonds()
+  const [withdrawTarget, setWithdrawTarget] = useState<BondItem | null>(null)
   const withdrawTriggerRef = useRef<HTMLElement | null>(null)
+  const [connectModalOpen, setConnectModalOpen] = useState(false)
+  const connectTriggerRef = useRef<HTMLElement | null>(null)
   const mismatchBannerId = 'bond-network-mismatch'
 
-  const bonds = initialBonds
+  const [bondAmount, setBondAmount] = useState('')
+  const [bondAmountError, setBondAmountError] = useState('')
+  const [isPendingCreate, setIsPendingCreate] = useState(false)
+  const [isPendingWithdraw, setIsPendingWithdraw] = useState(false)
+  const [txStatus, setTxStatus] = useState('')
+  const txStatusId = useId()
 
-  const handleCreateBond = useCallback(() => {
+  const bonds = useMemo(() => bondData.map(toBondItem), [bondData])
+
+  const handleCreateBond = useCallback(async () => {
     if (!isConnected) {
       connect()
       return
     }
-    navigate('/bond/new')
-  }, [isConnected, connect, navigate])
+    if (isPendingCreate) return
+    setIsPendingCreate(true)
+    setTxStatus(t('bond.txSubmitting', { defaultValue: 'Submitting transaction…' }))
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      setTxStatus('')
+      navigate('/bond/new')
+    } catch {
+      setTxStatus('')
+      addToast('danger', 'Transaction failed. Please try again.')
+    } finally {
+      setIsPendingCreate(false)
+    }
+  }, [isConnected, connect, navigate, isPendingCreate, addToast, t])
 
   const withdrawBreakdown = useMemo(
     () => (withdrawTarget ? computeWithdrawBreakdown(withdrawTarget) : null),
@@ -126,38 +202,38 @@ export default function Bond() {
   )
 
   const requestWithdraw = useCallback(
-    (bond: MockBond, event: React.MouseEvent<HTMLButtonElement>) => {
-      if (!isConnected) {
-        connect()
-        return
-      }
-
+    (bond: BondItem, event: React.MouseEvent<HTMLButtonElement>) => {
       withdrawTriggerRef.current = event.currentTarget
       setWithdrawTarget(bond)
     },
-    [isConnected, connect]
+    []
   )
 
   const cancelWithdraw = useCallback(() => {
     setWithdrawTarget(null)
   }, [])
 
-  const confirmWithdraw = useCallback(() => {
+  const confirmWithdraw = useCallback(async () => {
     if (!withdrawTarget || !withdrawBreakdown) return
+    if (isPendingWithdraw) return
+
+    setIsPendingWithdraw(true)
+    setTxStatus(t('bond.txSubmitting', { defaultValue: 'Submitting transaction…' }))
 
     const { penaltyUsdc } = withdrawBreakdown
-    const mockHash = 'b6d396a84d41bf162d05f32a51f8a846b0a6fb2abccedb441f71f11e9f1a2380'
     if (penaltyUsdc > 0) {
       addToast(
         'warning',
         `Bond withdrawn. ${formatUsdc(penaltyUsdc)} was slashed per early withdrawal policy.`,
-        { txHash: mockHash }
+        { txHash: 'b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3', network: walletNetwork ?? 'public' }
       )
     } else {
-      addToast('success', 'Bond withdrawn successfully.', { txHash: mockHash })
+      addToast('success', 'Bond withdrawn successfully.', {
+        txHash: 'c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4',
+        network: walletNetwork ?? 'public',
+      })
     }
-    setWithdrawTarget(null)
-  }, [withdrawTarget, withdrawBreakdown, addToast])
+  }, [withdrawTarget, withdrawBreakdown, addToast, isPendingWithdraw, walletNetwork, t])
 
   const slashExposureBond = useMemo(() => bonds.find((b) => getPenaltyRate(b.status) > 0), [bonds])
 
@@ -168,116 +244,177 @@ export default function Bond() {
 
   return (
     <div className="bond__container">
-      <div className="bond__headerSection">
-        <h1 className="bond__title">Bond USDC</h1>
-        <p id="bond-desc" className="bond__description">
-          Lock USDC into the Credence contract to build your economic reputation.
-        </p>
+      {/* aria-live region announces async transaction progress to assistive tech */}
+      <div id={txStatusId} role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+        {txStatus}
       </div>
 
-      <Banner severity="info">
-        Bonds are locked for a minimum of 30 days. Early withdrawal incurs a slash penalty.
-      </Banner>
+      <PageHeader title={t('bond.title')} description={t('bond.description')} />
+
+      <Banner severity="info">{t('bond.infoBanner')}</Banner>
 
       {!isConnected && (
         <Banner
-          severity="warning"
+          severity="warn"
           title="Connect wallet required"
-          action={{ label: 'Connect wallet', onClick: connect }}
+          action={{ label: 'Connect wallet', onClick: () => setConnectModalOpen(true) }}
         >
-          Create bond and withdraw actions require a connected Stellar wallet.
+          {t('bond.connectRequiredDescription')}
         </Banner>
       )}
 
       {networkMismatch.mismatch && (
         <Banner
-          severity="warning"
-          title="Network mismatch"
+          severity="warn"
+          title={t('bond.networkMismatch')}
           action={{
-            label: `Switch app to ${networkMismatch.actual}`,
+            label: t('bond.switchNetwork', { network: networkMismatch.actual }),
             onClick: () => setNetwork(walletNetwork === 'test' ? 'test' : 'public'),
           }}
         >
           <span id={mismatchBannerId}>
-            Credence is set to <strong>{networkMismatch.expected}</strong>, but Freighter is on{' '}
-            <strong>{networkMismatch.actual}</strong>. Switch the app to the wallet network before
-            creating or withdrawing a bond.
+            {t('bond.networkMismatchDescription', {
+              expected: networkMismatch.expected,
+              actual: networkMismatch.actual,
+            })}
           </span>
         </Banner>
       )}
 
       {slashBannerBreakdown && slashExposureBond && (
-        <Banner severity="warning" title="Slash exposure on early withdrawal">
-          Withdrawing {formatUsdc(slashExposureBond.amountUsdc)} while{' '}
-          <strong>{slashExposureBond.status === 'locked' ? 'locked' : 'in grace period'}</strong>{' '}
-          may slash up to {slashBannerBreakdown.penaltyAmount} (
-          {slashBannerBreakdown.penaltyPercent}% penalty). You would receive approximately{' '}
-          {slashBannerBreakdown.resultingBalance}.
+        <Banner severity="warn" title={t('bond.slashExposure')}>
+          {t('bond.slashExposureDescription', {
+            amount: formatUsdc(slashExposureBond.amountUsdc),
+            status: slashExposureBond.status === 'locked' ? 'locked' : 'in grace period',
+            penaltyAmount: slashBannerBreakdown.penaltyAmount,
+            percent: slashBannerBreakdown.penaltyPercent,
+            result: slashBannerBreakdown.resultingBalance,
+          })}
         </Banner>
       )}
 
       <div className="bond__cardGrid">
-        <ActionCard title="Create New Bond">
-          <p style={{ color: 'var(--credence-text-secondary)', margin: 0 }}>
-            Lock USDC using the guided four-step wizard — set an amount, choose a lock duration,
-            review slash terms, and confirm.
-          </p>
-          <Button
-            type="button"
-            onClick={handleCreateBond}
-            fullWidth
-            disabled={networkMismatch.mismatch}
-            aria-describedby={networkMismatch.mismatch ? mismatchBannerId : undefined}
-          >
-            {isConnected ? 'Create bond' : 'Connect wallet to continue'}
-          </Button>
-        </ActionCard>
+        <ConnectGate
+          title={t('bond.createNewBond')}
+          description={t('bond.connectToCreateBond')}
+          hideWhenDisconnected={false}
+        >
+          <ActionCard title={t('bond.createNewBond')}>
+            <p className="bond__cardDescription">{t('bond.createBondDescription')}</p>
 
-        <ActionCard title="Active Bonds">
-          {bonds.length === 0 ? (
-            <EmptyState
-              illustration="bond"
-              title="No active bonds"
-              description="You do not have any active bonds yet. Create your first bond to start building on-chain reputation."
-              action={{
-                label: 'Create your first bond',
-                onClick: handleCreateBond,
-              }}
-            />
-          ) : (
-            <ul className="bond__listContainer">
-              {bonds.map((bond) => (
-                <BondRow
-                  key={bond.id}
-                  bond={bond}
-                  isConnected={isConnected}
-                  onWithdraw={requestWithdraw}
-                  onConnect={connect}
-                />
-              ))}
-            </ul>
-          )}
-        </ActionCard>
+            <FormField
+              id="bond-amount-quick"
+              label={t('bond.amount')}
+              hint={t('bond.minimumAmount', { amount: MIN_BOND_AMOUNT })}
+              error={bondAmountError}
+            >
+              <AmountInput
+                value={bondAmount}
+                onChange={(next) => {
+                  setBondAmount(next)
+                  if (bondAmountError) setBondAmountError('')
+                }}
+                balance={0}
+                min={MIN_BOND_AMOUNT}
+                presets={[100, 500, 1000]}
+                currencyLabel="USDC"
+                disabled={!isConnected || networkMismatch.mismatch}
+                aria-describedby={networkMismatch.mismatch ? mismatchBannerId : undefined}
+              />
+            </FormField>
+
+            <Button
+              type="button"
+              onClick={handleCreateBond}
+              fullWidth
+              disabled={
+                !isConnected ||
+                networkMismatch.mismatch ||
+                (isConnected ? isPendingCreate : isConnecting)
+              }
+              isLoading={isConnected ? isPendingCreate : isConnecting}
+              aria-controls={txStatusId}
+              aria-describedby={
+                [networkMismatch.mismatch ? mismatchBannerId : null, isPendingCreate ? txStatusId : null]
+                  .filter(Boolean)
+                  .join(' ') || undefined
+              }
+              aria-haspopup={!isConnected ? 'dialog' : undefined}
+            >
+              {isConnected ? t('bond.createBond') : t('bond.connectToContinue')}
+            </Button>
+          </ActionCard>
+        </ConnectGate>
+
+        <ConnectGate
+          title={t('bond.manageBonds')}
+          description={t('bond.connectToManageBonds')}
+          hideWhenDisconnected={true}
+        >
+          <ActionCard title={t('bond.activeBonds')}>
+            {isLoadingBonds ? (
+              <LoadingSkeleton variant="bond-row" rows={3} />
+            ) : bondsError ? (
+              <ErrorState
+                type="backend"
+                title={t('bond.unableToLoad')}
+                action={{ label: t('bond.tryAgain'), onClick: () => void refetch() }}
+              />
+            ) : bonds.length === 0 ? (
+              <EmptyState
+                illustration="bond"
+                title={t('bond.noActiveBonds')}
+                description={t('bond.noActiveBondsDescription')}
+                action={{
+                  label: t('bond.createFirstBond'),
+                  onClick: handleCreateBond,
+                }}
+              />
+            ) : (
+              <ul className="bond__listContainer">
+                {bonds.map((bond) => (
+                  <BondRow
+                    key={bond.id}
+                    bond={bond}
+                    isConnected={isConnected}
+                    onWithdraw={requestWithdraw}
+                    onConnect={(event) => {
+                      connectTriggerRef.current = event.currentTarget
+                      setConnectModalOpen(true)
+                    }}
+                  />
+                ))}
+              </ul>
+            )}
+          </ActionCard>
+        </ConnectGate>
       </div>
 
       {withdrawTarget && withdrawBreakdown && (
         <Suspense fallback={null}>
           <ConfirmDialog
             open
-            title="Confirm bond withdrawal"
-            subtitle={`You are withdrawing bond #${withdrawTarget.id} (${formatUsdc(withdrawTarget.amountUsdc)}).`}
+            title={t('bond.confirmWithdrawal')}
+            subtitle={t('bond.withdrawalSubtitle', {
+              id: withdrawTarget.id,
+              amount: formatUsdc(withdrawTarget.amountUsdc),
+            })}
             breakdown={withdrawBreakdown}
             onConfirm={confirmWithdraw}
             onCancel={cancelWithdraw}
             returnFocusRef={withdrawTriggerRef}
+            isSubmitting={isPendingWithdraw}
           />
         </Suspense>
       )}
 
-      <Disclaimer
-        context="Bonding USDC locks funds in a non-custodial smart contract. Slashing conditions apply."
-        termsHref="#"
+      <ConnectWalletDialog
+        open={connectModalOpen}
+        onClose={() => setConnectModalOpen(false)}
+        returnFocusRef={connectTriggerRef}
       />
+
+      <Disclaimer context="Bonding USDC locks funds in a non-custodial smart contract. Slashing conditions apply." />
     </div>
   )
 }

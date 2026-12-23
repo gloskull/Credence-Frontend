@@ -2,6 +2,9 @@
 
 Credence Frontend uses [Vitest](https://vitest.dev/) with [React Testing Library](https://testing-library.com/docs/react-testing-library/intro/) and [jsdom](https://github.com/jsdom/jsdom) to unit-test components and hooks.
 
+Playwright browser tests cover key end-to-end flows and run against the Vite dev
+server with a mocked Freighter wallet.
+
 ---
 
 ## Running Tests
@@ -10,7 +13,38 @@ Credence Frontend uses [Vitest](https://vitest.dev/) with [React Testing Library
 npm run test          # single run (CI)
 npm run test:watch    # watch mode (development)
 npm run coverage      # single run with coverage report
+npm run test:e2e      # Playwright browser tests
+npm run typecheck     # type-check app, service worker, e2e specs and root configs
+npm run typecheck:tests # type-check test files and stories (tsconfig.test.json)
 ```
+
+### Type-checking
+
+`npm run typecheck` runs four TypeScript projects:
+
+- `tsconfig.json` — application source under `src/`
+- `tsconfig.node.json` — root build and test config files
+- `tsconfig.sw.json` — the service worker (`src/sw.ts`) with the `WebWorker` lib
+- `tsconfig.e2e.json` — Playwright specs under `tests/**` and `playwright.config.ts`
+
+`npm run typecheck:tests` remains available for the broader unit-test/story
+project and is not part of `npm run typecheck`.
+
+### Playwright end-to-end tests
+
+The Playwright configuration starts the app with `E2E_MOCK_WALLET=true`. E2E
+specs connect through the mock Freighter API, and intercept Stellar Horizon and
+application API requests with `page.route`, so they do not require a real wallet
+extension or a backend service.
+
+```bash
+npx playwright install chromium   # one-time browser setup
+npx playwright test tests/create-bond.spec.ts tests/withdraw-bond.spec.ts
+```
+
+`tests/create-bond.spec.ts` covers amount validation, the four-step bond wizard,
+and back navigation with amount preservation. `tests/withdraw-bond.spec.ts`
+covers early-withdrawal penalty details, confirmation, and cancellation.
 
 ---
 
@@ -22,17 +56,28 @@ All test configuration lives in the `test` block of [`vite.config.ts`](../vite.c
 test: {
   environment: 'jsdom',   // browser-like DOM
   globals: true,           // auto-import describe/it/expect/vi
-  setupFiles: ['./src/test/setup.ts'],
+  setupFiles: ['./src/test-setup.ts'],
 }
 ```
 
-### Setup file
+### Setup file and isolation
 
-[`src/test/setup.ts`](../src/test/setup.ts) runs before every test file and extends Vitest's `expect` with jest-dom matchers (`toBeInTheDocument`, `toHaveAttribute`, etc.):
+[`src/test-setup.ts`](../src/test-setup.ts) is the single active setup file. It
+extends Vitest with jest-dom matchers and installs shared browser polyfills.
 
-```ts
-import '@testing-library/jest-dom'
-```
+After each test it resets the API query cache, identity epoch, idempotency
+replay entries, offline outbox state, wallet adapter registry, Freighter SDK
+module cache, API rate limiter, and rate-limit notice. It also clears both
+`localStorage` and `sessionStorage` and restores real timers. Tests must set up
+the state they need rather than relying on a previous test.
+
+Before each test, the setup installs a fail-closed `fetch` mock. Any request
+that a test has not explicitly stubbed rejects with a descriptive error such
+as `Unmocked fetch in test: /api/example`; it cannot reach the real network.
+The global stub is removed after each test and reinstalled before the next.
+
+The obsolete `src/test/setup.ts` file has been removed. Do not add references
+to it; keep shared setup changes in `src/test-setup.ts`.
 
 ### Path alias
 
@@ -88,6 +133,44 @@ Use `fireEvent` only when you need to dispatch a specific low-level DOM event (e
 
 ---
 
+## Storybook Play Functions
+
+Stories that document a state visually should also assert the interaction that produces it. Use `@storybook/test` (the same `userEvent`/`expect`/`within` API as RTL, plus jest-dom matchers) inside a story's `play` function and wrap each assertion in `step` so the Interactions panel names the behaviour, not the click:
+
+```tsx
+import { expect, fn, userEvent, waitFor, within } from '@storybook/test'
+
+export const PlayPasteValidAddress: Story = {
+  name: 'Play – paste a valid address',
+  args: { value: '' },
+  play: async ({ canvasElement, step }) => {
+    const canvas = within(canvasElement)
+
+    await step('paste from the clipboard', async () => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { readText: fn(async () => 'stellar:G…') },
+      })
+      await userEvent.click(canvas.getByRole('button', { name: /paste address/i }))
+    })
+
+    await step('the address is accepted', async () => {
+      await waitFor(() => expect(canvas.getByRole('textbox')).toHaveValue('G…'))
+    })
+  },
+}
+```
+
+Guidelines:
+
+- Prefix play-function stories with `Play – ` and give them a `name` that describes the behaviour.
+- Use a controlled harness (`useState`) when the component is controlled; otherwise the typed value never renders back.
+- Stub browser APIs (`navigator.clipboard`) inside `play` — never rely on real permissions.
+- Verify locally with `npm run storybook` (Interactions panel green) and `npm run build-storybook`; the stories compile as part of `tsc` too.
+- Play functions currently cover `AddressInput` (paste sanitising, character counter, invalid message, clipboard denial) and `AmountInput` (sanitising/normalising, over-balance error, presets).
+
+---
+
 ## Mocking
 
 ### `matchMedia`
@@ -112,30 +195,37 @@ beforeAll(() => {
 })
 ```
 
-### `localStorage`
+### `localStorage` and `sessionStorage`
 
-Spy on `Storage.prototype` so tests stay isolated:
-
-```ts
-beforeEach(() => {
-  const store: Record<string, string> = {}
-  vi.spyOn(Storage.prototype, 'getItem').mockImplementation((key) => store[key] ?? null)
-  vi.spyOn(Storage.prototype, 'setItem').mockImplementation((key, val) => {
-    store[key] = String(val)
-  })
-})
-
-afterEach(() => vi.restoreAllMocks())
-```
+The shared setup clears both browser storage areas after every test. Tests
+should use the real jsdom storage APIs and set up only the keys they need.
+Avoid replacing `Storage.prototype` globally, since doing so can bypass the
+shared isolation contract.
 
 ### Clipboard
 
 ```ts
 beforeEach(() => {
-  vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined)
+  const mockFn = vi.fn()
+  // Use Object.defineProperty so the component's handlePaste sees our mock
+  Object.defineProperty(navigator, 'clipboard', {
+    writable: true,
+    configurable: true,
+    value: { readText: mockFn },
+  })
 })
 
-afterEach(() => vi.restoreAllMocks())
+afterEach(() => {
+  vi.restoreAllMocks()
+  // Ensure navigator.clipboard is restored
+  delete (navigator as any).clipboard
+})
+
+// **AddressInput-specific pattern**
+// In AddressInput.test.tsx, extract the mock into a top-level variable
+// for use in both paste-success and paste-fallback tests:
+//   let clipboardReadTextMock: ReturnType<typeof vi.fn>
+//   beforeEach(() => { clipboardReadTextMock = vi.fn(); ... })
 ```
 
 ### `requestAnimationFrame`
@@ -161,14 +251,47 @@ Run `npm run coverage` to generate a text summary and an `lcov` report.
 
 Per-file thresholds are enforced in `vite.config.ts`. The current targets are:
 
-| File                               | Lines | Branches |
-| ---------------------------------- | ----- | -------- |
-| `src/components/AddressInput.tsx`  | 90%   | 90%      |
-| `src/components/AmountInput.tsx`   | 80%   | 80%      |
-| `src/components/ConfirmDialog.tsx` | —     | 90%      |
-| `src/hooks/useFocusTrap.ts`        | —     | 85%      |
+| File                                       | Lines | Branches | Functions | Statements |
+| ------------------------------------------ | ----- | -------- | --------- | ---------- |
+| `src/api/client.ts`                        | 100%  | 100%     | 100%      | 100%       |
+| `src/api/amount.ts`                        | 100%  | 100%     | 100%      | 100%       |
+| `src/api/rateLimit.ts`                     | 95%   | 95%      | —         | —          |
+| `src/api/validators.ts`                    | 95%   | 95%      | —         | —          |
+| `src/api/operations.ts`                    | 100%  | 100%     | 100%      | 100%       |
+| `src/components/AddressInput.tsx`          | 90%   | 90%      | —         | —          |
+| `src/components/AmountInput.tsx`           | 100%  | 100%     | 100%      | 100%       |
+| `src/components/Badge.tsx`                 | —     | 95%      | —         | —          |
+| `src/components/BackToTop.tsx`             | 100%  | 100%     | 100%      | 100%       |
+| `src/components/controls/Select.tsx`       | 100%  | 100%     | 100%      | 100%       |
+| `src/components/controls/Toggle.tsx`       | 100%  | 100%     | 100%      | 100%       |
+| `src/hooks/useLocalStorage.ts`             | 95%   | 95%      | —         | —          |
+| `src/hooks/useReducedMotion.ts`            | —     | 90%      | —         | —          |
+| `src/lib/bondPenalty.ts`                   | 95%   | 95%      | 95%       | —          |
+| `src/lib/createBondFlowSteps.ts`           | 100%  | 100%     | 100%      | —          |
+| **Money-adjacent mutation & storage libs** |       |          |           |            |
+| `src/lib/mutationQueue.ts`                 | 95%   | 95%      | 95%       | 95%        |
+| `src/lib/mutationGuard.ts`                 | 100%  | 100%     | 100%      | 100%       |
+| `src/lib/idempotentOperation.ts`           | 95%   | 95%      | 95%       | 95%        |
+| `src/lib/pendingTransactionsStorage.ts`    | 90%   | 90%      | 90%       | 90%        |
+
+### Money-Adjacent Libraries
+
+The mutation and storage libraries (`mutationQueue`, `mutationGuard`, `idempotentOperation`, `pendingTransactionsStorage`) handle financial operations, optimistic concurrency control, idempotency, and transaction persistence. High coverage thresholds (90-100%) ensure correctness of:
+
+- **Balance version tracking** — optimistic concurrency control prevents stale balance updates
+- **Duplicate prevention** — deduplication and idempotency guards block concurrent identical mutations
+- **Input validation** — bond amounts and trust score addresses are bounded before expensive operations
+- **Storage migration paths** — versioned schemas with deterministic upgrade paths
 
 A build that misses a threshold exits with a non-zero code, which fails CI.
+
+### Money-Critical API Modules
+
+The API amount parser, rate limiter, runtime validators, and typed operation
+wrappers are covered directly by per-file thresholds. Amount parsing and
+operation wrappers require full coverage; rate limiting and response validation
+require at least 95% line and branch coverage to protect USDC precision,
+request throttling, and untrusted API data.
 
 ---
 

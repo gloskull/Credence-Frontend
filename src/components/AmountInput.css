@@ -50,6 +50,27 @@
   pointer-events: none;
 }
 
+.amountInput__spinner {
+  width: 16px;
+  height: 16px;
+  border: 2px solid var(--credence-color-primary);
+  border-top-color: transparent;
+  border-radius: 50%;
+  animation: amountInput-spin 1s linear infinite;
+}
+
+@keyframes amountInput-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .amountInput__spinner {
+    animation: none !important;
+  }
+}
+
 .amountInput__maxButton {
   padding: var(--credence-space-2) var(--credence-space-3);
   border-radius: var(--credence-radius-md);
@@ -125,15 +146,6 @@
 .amountInput__chip:disabled {
   opacity: 0.5;
   cursor: not-allowed;
-}
-
-.amountInput__error {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--credence-space-1);
-  color: var(--credence-color-danger-text, #dc2626);
-  font-size: var(--credence-font-size-sm);
-  line-height: var(--credence-line-height-tight, 1.4);
 }
 
 @media (max-width: 480px) {
